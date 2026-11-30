@@ -15,11 +15,15 @@ Each chart has two panels:
              x sqrt(L / 252). A weight flip only happens once the score leaves
              the band, so the two panels can be read against the same sessions.
 
-The window starts ``PRE_TRADING_SESSIONS`` sessions before the first live trading
-session, so the lookback base is already meaningful on the day the book started.
-Before that first session the weight is exactly 0 because the book held nothing,
-and the caption says so. A ticker without price history gets an annotation on its
-own chart rather than a zero-filled line: a padded close is not a measurement.
+The window starts at the first session the book actually held a position
+(``first_holding_session``: the first non-zero share count in ``share_history``),
+so the chart shows the book's life and not the warm-up before it. The series are
+still BUILT over ``PRE_TRADING_SESSIONS`` earlier sessions -- the dashed lookback
+line and the trend score need them for their first values -- but that stretch is
+not displayed, and nothing is drawn at 0 for it: each line starts at its first
+real value, so the left edge has no step from nothing to something. A ticker
+without price history gets an annotation on its own chart rather than a
+zero-filled line: a padded close is not a measurement.
 
 Closes come from ``dashboard.live_prices`` -- the same fetch the risk panel reads,
 not the committed parquet snapshot. Weights come from the ``positions`` table, one
@@ -60,9 +64,10 @@ TREND_BASE_LEGEND: str = (
     "close 120 sessions ago <br>(signal lookback base, NOT a moving average)"
 )
 
-# Sessions of history to show *before* the first live session. This is the same
-# number as the trend lookback: it puts the lookback base on screen from the first
-# day the book existed instead of starting the chart mid-trend.
+# Sessions of history to LOAD before the first live session. They are no longer
+# displayed -- the chart starts at the first held position -- but they are the
+# warm-up the dashed lookback line and the trend score read for their first
+# displayed values.
 PRE_TRADING_SESSIONS: int = 120
 
 # Calendar days to request from the price source. The chart needs
@@ -91,6 +96,11 @@ SHARE_SNAPSHOT_FROM: pd.Timestamp = pd.Timestamp("2026-09-28")
 # against the sleeve-coloured score AND against the band, so it is a darker neutral
 # than the weight line rather than a second grey of the same value.
 SHARES_COLOR: str = "#3e3b34"
+
+# Both of those axes now auto-range on the displayed sessions, so they need a pad:
+# enough that a peak is not clipped by the frame, small enough that a rebalance
+# inside one position still reads as a move.
+AXIS_PAD_FRACTION: float = 0.10
 
 
 def _sleeve_colour(ticker: str) -> str:
@@ -230,7 +240,9 @@ def _position_series(
 ) -> pd.Series | None:
     """One stored position column in ``ticker``, one value per plotted session.
 
-    - Before the first live session: 0.0, because there was no book.
+    - Before the first stored snapshot: NaN, because the book's own record did not
+      exist yet. NOT 0: a zero says "held none", which the pre-trade period cannot
+      claim, and drawing it puts a step at the left edge of every chart.
     - On a stored date with no row for this ticker: 0.0, because the book held none.
     - On a session with no stored snapshot at all: the previous stored value (the
       step holds), never an interpolated value.
@@ -262,13 +274,11 @@ def _position_series(
     )
 
     # ffill only carries a stored observation forward; it never backfills, so the
-    # days before the first live session stay NaN until we set them to zero below.
+    # sessions before the first snapshot stay NaN -- which is what we want: the line
+    # starts at the first real value instead of at a fabricated zero.
+    # ``first_live_session`` is kept in the signature because it anchors the window;
+    # it no longer writes zeros, and it never should have.
     aligned = by_date.reindex(sessions, method="ffill")
-
-    if first_live_session is not None:
-        first_live = pd.Timestamp(first_live_session).normalize()
-        aligned = aligned.copy()
-        aligned[sessions < first_live] = 0.0
 
     if aligned.notna().sum() == 0:
         return None
@@ -342,6 +352,80 @@ def shares_series(
     return combined.astype(float)
 
 
+def first_holding_session(
+    weights: pd.DataFrame | None,
+    share_history: pd.DataFrame | None,
+) -> pd.Timestamp | None:
+    """The first session the book actually HELD a position, read from the data.
+
+    ``share_history`` is the authority: a daily end-of-day share count that starts
+    on 2026-06-18 with every one of the eight names non-zero. ``positions`` is the
+    fallback, for a deployment whose share history has not been backfilled yet.
+
+    A row with a zero weight or a zero share count is "held none", not a holding,
+    so zeros are skipped: the date returned is the first real position, which is
+    where the chart's x-axis now starts.
+    """
+    candidates: list[pd.Timestamp] = []
+    if share_history is not None and not share_history.empty:
+        if {"session_date", "shares"} <= set(share_history.columns):
+            held = share_history[
+                pd.to_numeric(share_history["shares"], errors="coerce").fillna(0.0) != 0.0
+            ]
+            if not held.empty:
+                candidates.append(pd.Timestamp(held["session_date"].min()))
+    if weights is not None and not weights.empty and "weight" in weights.columns:
+        held = weights[
+            pd.to_numeric(weights["weight"], errors="coerce").fillna(0.0) != 0.0
+        ]
+        if not held.empty:
+            candidates.append(pd.Timestamp(held["trade_date"].min()))
+    if not candidates:
+        return None
+    return min(candidates)
+
+
+def display_window(
+    window: pd.DatetimeIndex,
+    first_holding: pd.Timestamp | None,
+) -> pd.DatetimeIndex:
+    """What is DRAWN: the window cut at the first held position.
+
+    The earlier sessions stay in the built series -- the lookback line and the trend
+    score get their first displayed values from them -- but they are not shown, so
+    the x-axis opens on the first trade instead of on 120 sessions of warm-up.
+    """
+    if first_holding is None or len(window) == 0:
+        return window
+    anchor = pd.Timestamp(first_holding).normalize()
+    shown = window[window >= anchor]
+    # Fewer than two sessions is not a chart: fall back rather than draw an empty one.
+    return shown if len(shown) >= 2 else window
+
+
+def _starts_at_first_holding(series: pd.Series | None) -> pd.Series | None:
+    """Trim a line back to its first real value.
+
+    A held weight of 0 before the book opened, or a share count of 0 for a session
+    nobody measured, is not a value: plotted, it is the step from 0 up to the first
+    position -- the kink at the left edge of every chart. Everything before this
+    ticker's first non-zero observation becomes a gap, and the line begins there.
+    Zeros AFTER a holding are kept: an exit to flat is a real, measured statement.
+    """
+    if series is None:
+        return None
+    values = series.astype(float)
+    known = values.dropna()
+    real = known[known != 0.0]
+    if real.empty:
+        # Nothing but zeros: an all-flat line is a real statement, and trimming it
+        # would leave an empty panel instead.
+        return values
+    trimmed = values.copy()
+    trimmed[trimmed.index < real.index[0]] = np.nan
+    return trimmed
+
+
 def build_ticker_history(
     closes: pd.DataFrame,
     weights: pd.DataFrame,
@@ -350,8 +434,16 @@ def build_ticker_history(
     first_live_session: pd.Timestamp | None,
     *,
     share_history: pd.DataFrame | None = None,
+    display_sessions: pd.DatetimeIndex | None = None,
 ) -> dict:
-    """Series for one chart: close, lookback close, trend score, band, weight."""
+    """Series for one chart, computed on ``sessions`` and cut to ``display_sessions``.
+
+    ``sessions`` is the deep window: the lookback close and the trend score are
+    computed there (from the full close history, so the first DISPLAYED session
+    still has a real 120-session base). ``display_sessions`` is what gets drawn, and
+    it is also the only stretch the y-axis ranges and the leading-zero trim see --
+    which is what lets a 20% position fill its axis instead of a -50%..+50% frame.
+    """
     if ticker not in closes.columns:
         empty = pd.Series(index=sessions, dtype=float)
         return {
@@ -378,6 +470,24 @@ def build_ticker_history(
     shares = shares_series(share_history, weights, ticker, sessions)
     vol = realised_vol(closes, ticker)
     band = dead_zone_half_width(vol)
+
+    if display_sessions is not None and len(display_sessions):
+        shown = display_sessions
+        price = price.reindex(shown)
+        lookback = lookback.reindex(shown)
+        trend_score = trend_score.reindex(shown)
+        if weight is not None:
+            weight = weight.reindex(shown)
+        if shares is not None:
+            shares = shares.reindex(shown)
+
+    # Each line starts at its first real value: no pre-trade 0 on either panel.
+    weight = _starts_at_first_holding(weight)
+    shares = _starts_at_first_holding(shares)
+    if weight is not None and weight.notna().sum() == 0:
+        weight = None
+    if shares is not None and shares.notna().sum() == 0:
+        shares = None
 
     return {
         "price": price,
@@ -439,28 +549,51 @@ def _price_range(price: pd.Series, lookback: pd.Series) -> list[float]:
     return [low - pad, high + pad]
 
 
+def _axis_range(
+    series: pd.Series | None,
+    *,
+    default: tuple[float, float],
+    min_pad: float,
+) -> list[float]:
+    """A tight, padded range over the DISPLAYED values, zero only when crossed.
+
+    These axes used to be symmetric around zero with a 25% floor, which on a 20%
+    position spent most of the panel on empty space and flattened the moves inside
+    one holding to a wiggle. Now the frame hugs the values -- so a rebalance inside
+    a position reads as the step it is -- and zero is forced back in only when the
+    line actually crosses it, because that crossing is a long-to-short flip and is
+    the one feature of this axis a reader looks for (EEM on 2026-11-02).
+    """
+    if series is None:
+        return [default[0], default[1]]
+    values = series.dropna()
+    if values.empty:
+        return [default[0], default[1]]
+    low = float(values.min())
+    high = float(values.max())
+    if low < 0.0 < high:
+        # Crossed zero inside the window: keep the zero line on screen and keep the
+        # two sides comparable by making the frame symmetric.
+        bound = max(abs(low), abs(high))
+        low, high = -bound, bound
+    pad = (high - low) * AXIS_PAD_FRACTION
+    pad = max(pad, min_pad)
+    return [low - pad, high + pad]
+
+
 def _weight_range(weight: pd.Series | None) -> list[float]:
-    if weight is None or weight.dropna().empty:
-        return [-0.5, 0.5]
-    bound = max(0.25, float(weight.abs().max()) * 1.15)
-    return [-bound, bound]
+    """Y-range for the held-weight axis over the displayed window."""
+    return _axis_range(weight, default=(-0.5, 0.5), min_pad=0.005)
 
 
 def _shares_range(shares: pd.Series | None) -> list[float]:
-    """Y-range for the share-count axis, always including zero.
+    """Y-range for the share-count axis over the displayed window.
 
-    Zero is in range on purpose: the line crossing it is a long-to-short flip, and
-    it is the one feature of this axis a reader looks for.
+    Same rule as the weight: hug the visible values with a pad measured in shares,
+    and keep zero in range when -- and only when -- the line crosses it, since that
+    crossing is the long-to-short flip.
     """
-    if shares is None or shares.dropna().empty:
-        return [0.0, 1.0]
-    values = shares.dropna()
-    low = min(0.0, float(values.min()))
-    high = max(0.0, float(values.max()))
-    if high <= low:
-        return [low - 1.0, high + 1.0]
-    pad = (high - low) * 0.08
-    return [low - pad, high + pad]
+    return _axis_range(shares, default=(0.0, 1.0), min_pad=1.0)
 
 
 def ticker_figure(
@@ -468,7 +601,11 @@ def ticker_figure(
     history: dict,
     sessions: pd.DatetimeIndex,
 ) -> go.Figure:
-    """One ticker: price and weight on top, trend score and dead zone below."""
+    """One ticker: price and weight on top, trend score and shares held below.
+
+    ``sessions`` is the displayed window, so the x-axis opens on the first trade and
+    every trace starts where its own data starts -- never with a pre-trade 0.
+    """
     from dashboard.views.operational import NEUTRAL_COLOR
 
     colour = _sleeve_colour(ticker)
@@ -729,6 +866,9 @@ def _legend_slot(container) -> None:
         "ticker's own 63-session realised vol × √(120/252); the signal only flips "
         "when the score leaves the band, so watch the band edges against the "
         "weight steps above.\n\n"
+        "The chart starts at the first session the book held a position; the "
+        "earlier sessions are used only to give the lookback line and the score "
+        "their values, and are not drawn.\n\n"
         "Colour is the asset class: equity blue, rates green, credit violet, "
         "commodity amber."
     )
@@ -742,6 +882,11 @@ def render_grid(
     """Eight ticker charts in a 3x3 grid; Streamlit stacks the columns on phones."""
     from dashboard.views.operational import _plot
 
+    share_history = (
+        share_history if share_history is not None
+        else pd.DataFrame(columns=["session_date", "ticker", "shares"])
+    )
+
     sessions = trading_sessions(closes)
     if len(sessions) == 0:
         st.warning("The price source returned no sessions, so there is nothing to chart.")
@@ -752,28 +897,30 @@ def render_grid(
         if not weights.empty and weights["trade_date"].notna().any()
         else None
     )
-    window = history_window(closes, first_live)
+    first_holding = first_holding_session(weights, share_history)
+    # The COMPUTED window keeps the warm-up (the lookback line and the score read it
+    # for their first displayed values); what is DRAWN is cut at the first held
+    # position -- 2026-06-18 in the live book, not 120 sessions before it.
+    anchor = first_live
+    if first_holding is not None and (anchor is None or first_holding < anchor):
+        anchor = first_holding
+    window = history_window(closes, anchor)
     if len(window) == 0:
         st.warning("No session falls inside the signal-history window.")
         return
+    displayed = display_window(window, first_holding)
 
-    if first_live is not None:
+    if first_holding is not None:
         st.caption(
-            f"From {window[0].date()} — 120 sessions before the first live session "
-            f"({first_live.date()}) — to {window[-1].date()}. Position weight is 0 "
-            "before that first session, when the book held nothing."
+            f"From the first trade ({displayed[0].date()}) to {displayed[-1].date()}. "
+            "Lookback line and trend score use the prior 120 sessions for their values."
         )
     else:
         st.caption(
             "No stored position history, so weights are omitted. Price runs over the "
-            f"last {PRE_TRADING_SESSIONS} sessions: {window[0].date()} to "
-            f"{window[-1].date()}."
+            f"last {PRE_TRADING_SESSIONS} sessions: {displayed[0].date()} to "
+            f"{displayed[-1].date()}."
         )
-
-    share_history = (
-        share_history if share_history is not None
-        else pd.DataFrame(columns=["session_date", "ticker", "shares"])
-    )
 
     rows = [UNIVERSE[i:i + 3] for i in range(0, len(UNIVERSE), 3)]
     for row_index, tickers in enumerate(rows):
@@ -781,11 +928,11 @@ def render_grid(
         for column, ticker in zip(columns, tickers):
             history = build_ticker_history(
                 closes, weights, ticker, window, first_live,
-                share_history=share_history,
+                share_history=share_history, display_sessions=displayed,
             )
             with column:
                 _plot(
-                    ticker_figure(ticker, history, window),
+                    ticker_figure(ticker, history, displayed),
                     height=460,
                     top=36,
                     legend_below=True,

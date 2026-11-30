@@ -69,6 +69,25 @@ def test_dates_before_the_series_starts_are_gaps_too() -> None:
     assert series.loc[sessions[3]] == pytest.approx(50.0)
 
 
+def test_a_leading_zero_share_row_is_a_gap_not_the_start_of_the_line() -> None:
+    """The panel used to open on a fabricated 0 and step up to the first holding.
+
+    A 0 before the first position is the same kink the weight line had, so the line
+    starts at the first real count instead. Zeros AFTER a holding are kept: an exit
+    to flat is measured, and it is the flip the reader is looking for.
+    """
+    sessions = pd.bdate_range("2026-06-15", periods=4)
+    frame = _share_history(sessions, [0.0, 0.0, 40.0, 42.0])
+
+    series = signal_history._starts_at_first_holding(
+        signal_history.shares_series(frame, None, "SPY", sessions)
+    )
+
+    assert series.iloc[:2].isna().all()
+    assert series.iloc[2] == pytest.approx(40.0)
+    assert series.iloc[3] == pytest.approx(42.0)
+
+
 def test_a_ticker_absent_from_the_history_omits_the_axis() -> None:
     sessions = pd.bdate_range("2026-01-05", periods=4)
     frame = _share_history(sessions, [10.0, 10.0, 10.0, 10.0], ticker="TLT")

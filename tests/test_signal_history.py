@@ -95,7 +95,7 @@ class TestTrendBase:
 
 
 class TestStoredWeight:
-    def test_zero_before_the_first_live_session_and_zero_when_not_held(self) -> None:
+    def test_pre_trade_sessions_are_gaps_and_a_missing_row_is_zero(self) -> None:
         sessions = pd.bdate_range("2026-01-05", periods=10)
         first_live = sessions[5]
         weights = pd.DataFrame(
@@ -113,7 +113,9 @@ class TestStoredWeight:
         spy = signal_history.weight_series(weights, "SPY", sessions, first_live)
         tlt = signal_history.weight_series(weights, "TLT", sessions, first_live)
 
-        assert (spy.iloc[:5] == 0.0).all()
+        # Before the book's first snapshot the weight is UNKNOWN, not zero: 0 there
+        # is the pre-trade step at the left edge of every chart.
+        assert spy.iloc[:5].isna().all()
         assert spy.loc[sessions[5]] == 0.2
         # sessions[7] has no stored snapshot: the step holds the previous weight.
         assert spy.loc[sessions[7]] == 0.2
@@ -343,3 +345,156 @@ class TestLayout:
         assert "load_live_closes" in source
         assert "load_close_matrix" not in source
         assert "load_universe_close" not in source
+
+
+class TestDisplayWindow:
+    """The x-axis opens on the first trade, not on 120 sessions of warm-up."""
+
+    def test_the_displayed_window_drops_the_warm_up(self) -> None:
+        sessions = pd.bdate_range("2026-01-05", periods=20)
+        shown = signal_history.display_window(sessions, sessions[6])
+
+        assert shown[0] == sessions[6]
+        assert shown[-1] == sessions[-1]
+
+    def test_without_a_holding_the_whole_window_is_drawn(self) -> None:
+        sessions = pd.bdate_range("2026-01-05", periods=20)
+        assert signal_history.display_window(sessions, None).equals(sessions)
+
+    def test_the_first_holding_skips_zero_share_rows(self) -> None:
+        share_history = pd.DataFrame(
+            [
+                {"session_date": pd.Timestamp("2026-06-16"), "ticker": "SPY", "shares": 0.0},
+                {"session_date": pd.Timestamp("2026-06-18"), "ticker": "SPY", "shares": 40.0},
+            ]
+        )
+        weights = pd.DataFrame(
+            [{"trade_date": pd.Timestamp("2026-06-18"), "ticker": "SPY", "weight": 0.2}]
+        )
+
+        assert signal_history.first_holding_session(
+            weights, share_history
+        ) == pd.Timestamp("2026-06-18")
+
+    def test_the_first_holding_falls_back_to_the_position_rows(self) -> None:
+        weights = pd.DataFrame(
+            [{"trade_date": pd.Timestamp("2026-06-18"), "ticker": "SPY", "weight": 0.2}]
+        )
+        empty = pd.DataFrame(columns=["session_date", "ticker", "shares"])
+
+        assert signal_history.first_holding_session(
+            weights, empty
+        ) == pd.Timestamp("2026-06-18")
+        assert signal_history.first_holding_session(None, None) is None
+
+    def test_no_line_starts_with_a_pre_trade_zero(self) -> None:
+        closes = _closes()
+        weights = _weights("2026-05-04", "2026-06-30")
+        first_live = weights["trade_date"].min()
+        window = signal_history.history_window(closes, first_live)
+        displayed = signal_history.display_window(window, first_live)
+        share_history = pd.DataFrame(
+            [{"session_date": d, "ticker": "SPY", "shares": 40.0} for d in displayed]
+        )
+
+        history = signal_history.build_ticker_history(
+            closes, weights, "SPY", window, first_live,
+            share_history=share_history, display_sessions=displayed,
+        )
+
+        # The built series IS the displayed window: no warm-up is drawn.
+        assert history["price"].index[0] == displayed[0]
+        assert history["weight"].index[0] == displayed[0]
+        assert history["shares"].index[0] == displayed[0]
+        # And each line opens on a real value, not on 0.
+        assert history["weight"].iloc[0] == pytest.approx(0.1)
+        assert history["shares"].iloc[0] == pytest.approx(40.0)
+        # The lookback at the first displayed session is still the close from 120
+        # sessions earlier: the warm-up is used for its VALUE, not for its dates.
+        pos = closes["SPY"].index.get_loc(displayed[0])
+        assert history["lookback"].iloc[0] == closes["SPY"].iloc[pos - 120]
+        assert history["trend_score"].iloc[0] == pytest.approx(
+            closes["SPY"].iloc[pos] / closes["SPY"].iloc[pos - 120] - 1.0
+        )
+
+    def test_a_later_first_holding_leaves_a_gap_not_a_zero(self) -> None:
+        closes = _closes()
+        sessions = signal_history.trading_sessions(closes)
+        first_live = sessions[200]
+        window = signal_history.history_window(closes, first_live)
+        displayed = signal_history.display_window(window, first_live)
+        # GLD's first position lands three sessions after the book's first trade.
+        weights = pd.DataFrame([
+            {"trade_date": d, "ticker": "GLD", "weight": 0.2} for d in displayed[3:]
+        ])
+        share_history = pd.DataFrame([
+            {"session_date": d, "ticker": "GLD", "shares": 25.0} for d in displayed[3:]
+        ])
+
+        history = signal_history.build_ticker_history(
+            closes, weights, "GLD", window, first_live,
+            share_history=share_history, display_sessions=displayed,
+        )
+
+        assert history["weight"].iloc[:3].isna().all(), "a gap, never a 0"
+        assert history["shares"].iloc[:3].isna().all()
+        assert history["weight"].iloc[3] == pytest.approx(0.2)
+        assert history["shares"].iloc[3] == pytest.approx(25.0)
+        # Price still starts at the first displayed session: it was measured all along.
+        assert history["price"].iloc[0] == closes["GLD"].loc[displayed[0]]
+
+    def test_the_weight_axis_hugs_the_position_instead_of_a_fixed_frame(self) -> None:
+        weight = pd.Series(
+            [0.20, 0.21, 0.19, 0.20], index=pd.bdate_range("2026-06-18", periods=4)
+        )
+
+        low, high = signal_history._weight_range(weight)
+
+        assert low > 0.0 and high < 0.5
+        assert (high - low) < 0.05, "a 20% position should fill its own axis"
+        assert low < 0.19 and high > 0.21
+
+    def test_zero_stays_on_the_weight_axis_when_the_line_crosses_it(self) -> None:
+        weight = pd.Series(
+            [0.2, 0.2, -0.2, -0.2], index=pd.bdate_range("2026-06-18", periods=4)
+        )
+
+        low, high = signal_history._weight_range(weight)
+
+        assert low < 0.0 < high
+
+    def test_the_shares_axis_keeps_zero_only_when_the_count_flips_sign(self) -> None:
+        shares = pd.Series(
+            [40.0, 40.0, -30.0, -30.0], index=pd.bdate_range("2026-06-18", periods=4)
+        )
+
+        low, high = signal_history._shares_range(shares)
+        assert low < 0.0 < high
+
+        all_long = signal_history._shares_range(shares.where(shares > 0.0))
+        assert all_long[0] > 0.0, "all-long: no forced zero, the axis hugs the count"
+        assert all_long[1] - all_long[0] < 10.0
+
+    def test_the_caption_names_the_first_trade_and_the_lookback(self, monkeypatch) -> None:
+        closes = _closes()
+        tickers = ("SPY", "EFA", "EEM", "TLT", "IEF", "HYG", "LQD", "GLD")
+        for ticker in ("EFA", "EEM", "IEF", "LQD"):
+            closes[ticker] = closes["SPY"]
+        weights = _weights("2026-05-04", "2026-06-30", tickers=tickers)
+
+        captions: list[str] = []
+        monkeypatch.setattr(
+            signal_history.st, "columns", lambda n: [_FakeColumn() for _ in range(n)]
+        )
+        monkeypatch.setattr(
+            signal_history.st, "caption", lambda text, *a, **k: captions.append(text)
+        )
+        monkeypatch.setattr(signal_history.st, "warning", lambda *a, **k: None)
+        monkeypatch.setattr(operational, "_plot", lambda fig, **k: None)
+
+        signal_history.render_grid(closes, weights)
+
+        caption = " ".join(captions)
+        assert "From the first trade (2026-05-04)" in caption
+        assert "Lookback line and trend score use the prior 120 sessions" in caption
+        assert "Position weight is 0" not in caption

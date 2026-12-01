@@ -26,6 +26,7 @@ import os
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from typing import Optional
 
 try:
@@ -51,6 +52,13 @@ from signals.etf_universe import UNIVERSE
 
 LOG_DIR = Path("execution/logs")
 PAPER_ENDPOINT = "https://paper-api.alpaca.markets"
+
+# The zone a portfolio-history stamp is dated in. The endpoint stamps each session's
+# close on the session's own New York evening (20:00 ET, or 17:00 ET on an early close),
+# so the local date of a stamp is the session date. Dating those stamps in UTC moves
+# every full session's close to the next calendar day and leaves a half day's close on
+# its own day, which is the mismatch that broke the 2026-11-27 pairing.
+EQUITY_STAMP_TZ = ZoneInfo("America/New_York")
 
 # Guard 1 (position-size cap) is NAV-relative: it limits how large a single
 # position can be as a fraction of the book.  With vol-targeted weights across
@@ -321,7 +329,17 @@ class EquityHistoryReadError(RuntimeError):
 
 
 def fetch_equity_history(client, session_date: str) -> dict[str, float]:
-    """End-of-day account equity per calendar day, from the portfolio history -- a read.
+    """End-of-day account equity per SESSION, from the portfolio history -- a read.
+
+    Keyed by the session's own New York date, which is what the broker's stamp already
+    is: the endpoint writes each close at 20:00 ET (17:00 ET on an early close), so the
+    stamp's New York calendar date is the session it belongs to. Keying it in UTC
+    instead put every full session's close on the NEXT calendar day and put a half
+    day's close on its own day, so no single offset could map labels back to sessions:
+    the close of 2026-11-27 (13:00 ET early close) was labelled 11-27 while the close
+    of 11-24 was labelled 11-25. Worse, a full session followed by an early close
+    (2026-12-23 then 12-24) puts two different closes on one UTC date, and a dict keyed
+    that way silently keeps only the second.
 
     Needed because the decomposition is measured close to close, and the only NAV the
     execution job records is sampled at its 10:31 run. Reconciling a close-to-close number
@@ -363,7 +381,11 @@ def fetch_equity_history(client, session_date: str) -> dict[str, float]:
         if value is None:
             continue
         try:
-            day_text = datetime.fromtimestamp(int(stamp), tz=timezone.utc).date().isoformat()
+            # New York, not UTC: the session date is the stamp's local date. See the
+            # docstring -- the UTC date is the session date only for a half day.
+            day_text = (
+                datetime.fromtimestamp(int(stamp), tz=EQUITY_STAMP_TZ).date().isoformat()
+            )
         except (TypeError, ValueError, OSError):
             continue
         out[day_text] = float(value)

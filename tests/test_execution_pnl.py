@@ -167,26 +167,28 @@ def test_the_short_distribution_adjustment_is_named_not_absorbed() -> None:
     assert "paper already carries" not in (ep.short_distribution_note(0.0) or "")
 
 
-def test_a_monday_with_no_stamp_of_its_own_still_has_a_close() -> None:
-    """The endpoint has no point on most Mondays and a stray one on most Saturdays.
+def test_a_monday_close_is_keyed_by_the_monday_itself() -> None:
+    """The series is keyed by session date, so a Monday needs no date arithmetic.
 
-    Each close is stamped with the following calendar day, so the close of Monday
-    2026-11-02 is stamped 2026-11-03. Reading a close as "the stamp on the session" finds
-    14 of 24 sessions and loses every Monday; reading it as "the first stamp after the
-    session" finds all 24.
+    The broker stamps each close on the session's own New York evening, so the key for
+    Monday 2026-11-02 is 2026-11-02. Reading it as "the first stamp after the session"
+    is what the labels used to need while they were dated in UTC, and it answers with
+    the NEXT session's close here -- 1010.0, not 1000.0 -- which is why the reading is
+    pinned against that value rather than only against the right one.
     """
-    equity = {"2026-10-31": 900.0, "2026-11-03": 1000.0, "2026-11-04": 1010.0}
+    equity = {"2026-10-30": 900.0, "2026-11-02": 1000.0, "2026-11-03": 1010.0}
     sessions = ["2026-10-30", "2026-11-02", "2026-11-03", "2026-11-04"]
 
     assert ep.close_equity(equity, "2026-10-30") == pytest.approx(900.0)
-    assert ep.close_equity(equity, "2026-11-02") == pytest.approx(1000.0), "stamped the day after"
+    assert ep.close_equity(equity, "2026-11-02") == pytest.approx(1000.0), "the Monday itself"
+    assert ep._first_stamp_after(equity, "2026-11-02") == pytest.approx(1010.0), "old reading"
     assert ep.session_equity_change(equity, sessions, "2026-11-02") == pytest.approx(100.0)
 
 
 def test_the_equity_change_spans_the_session_not_the_morning() -> None:
     """Both sides close to close: the closes either side of the session, nothing else."""
     sessions = ["2026-10-29", "2026-10-30", "2026-11-02"]
-    equity = {"2026-10-30": 1000.0, "2026-11-01": 1040.0, "2026-11-03": 990.0}
+    equity = {"2026-10-29": 1000.0, "2026-10-30": 1040.0, "2026-11-02": 990.0}
 
     assert ep.session_equity_change(equity, sessions, "2026-10-30") == pytest.approx(40.0)
     assert ep.session_equity_change(equity, sessions, "2026-11-02") == pytest.approx(-50.0)
@@ -202,25 +204,25 @@ def test_a_missing_equity_day_is_not_back_filled() -> None:
     assert ep.session_equity_change({"2026-10-30": 1.0}, sessions, "2026-10-29") is None, "first session"
 
 
-def test_the_convention_check_notices_when_the_naive_reading_wins() -> None:
-    """If the endpoint starts stamping the session it belongs to, this run says so."""
+def test_the_convention_check_stays_quiet_when_the_session_date_reading_wins() -> None:
+    """A series keyed by session date, with a book measured session to session."""
     sessions = [f"2026-10-{d:02d}" for d in range(1, 11)]
     equity = {s: float(1000 + i * i) for i, s in enumerate(sessions)}
-    # book = the naive delta, so the naive pairing explains it exactly and the shifted one
-    # does not.
+    # book = the session-to-session delta, which is the reading this module uses.
     book = {s: equity[s] - equity[sessions[i - 1]] for i, s in enumerate(sessions) if i}
 
     result = ep.convention_check(book, equity, sessions, window=10)
 
-    assert result["verdict"] == "naive_better"
-    assert result["warning"] == "EQUITY_LAG convention may have changed"
-    assert result["naive_mean_abs"] < result["current_mean_abs"]
+    assert result["verdict"] == "current_better"
+    assert result["warning"] is None
 
 
-def test_the_convention_check_stays_quiet_when_the_shifted_reading_wins() -> None:
+def test_the_convention_check_notices_when_the_next_day_reading_wins() -> None:
+    """If the labels go back to carrying the following calendar day, the run says so."""
     sessions = [f"2026-10-{d:02d}" for d in range(1, 11)]
     equity = {s: float(1000 + i * i) for i, s in enumerate(sessions)}
-    # book = the shifted delta: close(s_i) - close(s_{i-1}) under "first stamp after".
+    # book = the next-day delta, so "first stamp after the session" explains it exactly
+    # and the session-date reading does not.
     book = {}
     for i, s in enumerate(sessions):
         if i == 0 or i == len(sessions) - 1:
@@ -229,8 +231,9 @@ def test_the_convention_check_stays_quiet_when_the_shifted_reading_wins() -> Non
 
     result = ep.convention_check(book, equity, sessions, window=10)
 
-    assert result["verdict"] == "current_better"
-    assert result["warning"] is None
+    assert result["verdict"] == "naive_better"
+    assert result["warning"] == "EQUITY_LAG convention may have changed"
+    assert result["naive_mean_abs"] < result["current_mean_abs"]
 
 
 def test_the_reconciliation_adds_back_what_paper_never_debits(monkeypatch) -> None:
@@ -252,7 +255,7 @@ def test_the_reconciliation_adds_back_what_paper_never_debits(monkeypatch) -> No
     )
     monkeypatch.setattr(
         ap, "fetch_equity_history",
-        lambda client, day: {"2026-10-30": 1300.0, "2026-11-02": 1000.0},
+        lambda client, day: {"2026-10-29": 1300.0, "2026-10-30": 1000.0},
     )
 
     report = ep.record_execution_component(
@@ -471,10 +474,11 @@ def test_the_email_says_the_gap_out_loud(monkeypatch) -> None:
 def test_published_closes_agrees_with_close_equity_on_a_covered_window() -> None:
     """Where the read covers a session, the stored value is the reconciled one.
 
-    2026-10-30 is a Friday whose close is labelled 2026-10-31 (Saturday); Monday
-    2026-11-02's close is labelled 2026-11-03. Both readings must agree.
+    Friday 2026-10-30's close is keyed 2026-10-30 and Monday 2026-11-02's is keyed
+    2026-11-02, which is what the broker's New York-dated stamp gives. Both readings
+    must agree, and the stored row must be the session's own close.
     """
-    equity = {"2026-10-31": 900.0, "2026-11-03": 1000.0, "2026-11-04": 1010.0}
+    equity = {"2026-10-30": 900.0, "2026-11-02": 1000.0, "2026-11-03": 1010.0}
     sessions = ["2026-10-30", "2026-11-02", "2026-11-03", "2026-11-04"]
 
     closes = ep.published_closes(equity, sessions, before="2026-11-04")
@@ -490,22 +494,22 @@ def test_published_closes_agrees_with_close_equity_on_a_covered_window() -> None
 
 
 def test_published_closes_skips_a_session_the_read_does_not_cover() -> None:
-    """A missing label is a missing row, not the next session's close.
+    """A session with no close of its own is missing, not filled from a neighbour.
 
-    close_equity() would answer 1200.0 for 2026-11-02 here -- the first stamp after
-    it -- because that is the tolerant reading the reconciliation wants. Storing it
-    would put a later session's equity on an earlier date, so the row is skipped.
+    Both the stored series and the reconciliation answer with nothing here, rather than
+    borrowing 2026-11-10's equity for 2026-11-02: a borrowed point pairs two different
+    windows, which is the failure this module exists to remove.
     """
-    equity = {"2026-10-30": 900.0, "2026-11-10": 1200.0}
+    equity = {"2026-10-29": 900.0, "2026-11-10": 1200.0}
     sessions = ["2026-10-29", "2026-11-02"]
 
     assert ep.published_closes(equity, sessions) == {"2026-10-29": 900.0}
-    assert ep.close_equity(equity, "2026-11-02") == pytest.approx(1200.0)
+    assert ep.close_equity(equity, "2026-11-02") is None
 
 
 def test_published_closes_honours_the_start_of_the_series() -> None:
-    # 2026-10-01 (the label) is the close of 2026-09-30; 2026-10-02 is 10-01's own.
-    equity = {"2026-10-01": 500.0, "2026-10-02": 510.0}
+    # The series reaches back one session past the requested start.
+    equity = {"2026-09-30": 500.0, "2026-10-01": 510.0}
     sessions = ["2026-09-30", "2026-10-01"]
 
     assert ep.published_closes(equity, sessions, start="2026-10-01") == {
@@ -523,9 +527,9 @@ def test_the_execution_report_carries_the_closes_it_read(monkeypatch) -> None:
         ap,
         "fetch_equity_history",
         lambda client, day: {
-            "2026-10-30": 1300.0,
-            "2026-11-03": 1000.0,
-            "2026-11-04": 1005.0,
+            "2026-10-29": 1300.0,
+            "2026-11-02": 1000.0,
+            "2026-11-03": 1005.0,
         },
     )
 

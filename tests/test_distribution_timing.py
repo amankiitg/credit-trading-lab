@@ -124,12 +124,12 @@ def test_the_pay_date_reconciles_when_the_brokers_debit_is_read(monkeypatch) -> 
     monkeypatch.setattr(ap, "connect", lambda dry_run=True: _FakeClient(PAY_DATE_ROWS))
     monkeypatch.setattr(ap, "fetch_session_fills", lambda client, day: [])
     monkeypatch.setattr(ap, "fetch_session_dividends", lambda client, day: PAY_DATE_ROWS)
-    # Each close is stamped with the FOLLOWING calendar day, so the close held into
-    # 2026-11-05 is the row stamped 2026-11-05 and its own close is stamped 2026-11-06.
+    # Each close is keyed by its own session: the close held into 2026-11-05 is
+    # 2026-11-04's, and 2026-11-05's own close is the second row.
     monkeypatch.setattr(
         ap,
         "fetch_equity_history",
-        lambda client, day: {"2026-11-05": 100_436.15, "2026-11-06": 100_000.00},
+        lambda client, day: {"2026-11-04": 100_436.15, "2026-11-05": 100_000.00},
     )
 
     report = ep.record_execution_component(

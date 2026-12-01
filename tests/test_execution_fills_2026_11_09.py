@@ -269,7 +269,7 @@ def test_todays_email_has_four_fills_no_distribution_claim_and_a_residual(monkey
     """
     monkeypatch.setattr(
         ap, "fetch_equity_history",
-        lambda client, day: {"2026-11-07": 98000.0, "2026-11-10": 98184.95},
+        lambda client, day: {"2026-11-06": 98000.0, "2026-11-09": 98184.95},
     )
     client = _ReadingClient(TODAY_FILLS)
 
@@ -300,7 +300,7 @@ def test_only_the_short_leg_is_added_back(monkeypatch) -> None:
     monkeypatch.setattr(ap, "fetch_session_fills", lambda client, day: [])
     monkeypatch.setattr(
         ap, "fetch_equity_history",
-        lambda client, day: {"2026-11-07": 98000.0, "2026-11-10": 98000.0},
+        lambda client, day: {"2026-11-06": 98000.0, "2026-11-09": 98000.0},
     )
 
     long_paid = ep.record_execution_component(

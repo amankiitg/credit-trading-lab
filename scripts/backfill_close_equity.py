@@ -22,10 +22,12 @@ Three things it deliberately does NOT do:
     dashboard.supabase_client (the same client the dashboard and the crons use) and
     the output names only the date range and the row count.
 
-The stamp convention is the reconciliation's: the endpoint labels a close with the
-FOLLOWING calendar day, so the close of session D is the point labelled D+1.
-risk.execution_pnl.published_closes() turns those labels back into sessions; a
-session with no label of its own is skipped rather than filled from a later point.
+The stamp convention is the reconciliation's: the endpoint stamps each close on the
+session's own New York evening, so the stamp's local date is the session date -- the
+20:00 ET stamp on a full session and the 17:00 ET stamp on an early close are both
+dated the session day. risk.execution_pnl.published_closes() reads those stamps as
+sessions; a session with no stamp of its own is skipped rather than filled from a
+neighbouring point.
 
 The nightly run keeps the table current from here on, so this is safe to re-run (the
 upsert is on session_date) but it is not scheduled.

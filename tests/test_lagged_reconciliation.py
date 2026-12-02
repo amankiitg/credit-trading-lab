@@ -1,10 +1,9 @@
 """Lagged reconciliation: the evening email reports the PREVIOUS session's residual.
 
-The portfolio-history endpoint labels each close with the FOLLOWING calendar day.
-At 17:30 ET on session D the point labelled D+1 does not exist, so D's residual is
-never measurable by the run that measures D. The point labelled D is D-1's close,
-and it is published by then. Tonight's residual therefore belongs to D-1, and the
-email says which session it belongs to.
+The portfolio-history endpoint stamps each close at 20:00 ET, so the close of session
+D does not exist at 17:30 ET on D and D's residual is never measurable by the run that
+measures D. D-1's close was stamped the previous evening and is published by then, so
+tonight's residual belongs to D-1, and the email says which session it belongs to.
 
 What is reconciled for D-1 is what was PUBLISHED for it: its book total comes from
 the stored sleeve rows, and only its traded part is read again (from the fills).
@@ -45,7 +44,7 @@ def test_monday_evening_reconciles_friday(monkeypatch) -> None:
     _fills(monkeypatch)
     monkeypatch.setattr(
         ap, "fetch_equity_history",
-        lambda client, session: _equity(**{"2026-11-06": 100_000.0, "2026-11-07": 101_000.0}),
+        lambda client, session: _equity(**{"2026-11-05": 100_000.0, "2026-11-06": 101_000.0}),
     )
 
     report = ep.record_prior_reconciliation(
@@ -71,7 +70,7 @@ def test_tuesday_evening_reconciles_monday(monkeypatch) -> None:
     _fills(monkeypatch)
     monkeypatch.setattr(
         ap, "fetch_equity_history",
-        lambda client, session: _equity(**{"2026-11-07": 100_000.0, "2026-11-10": 102_000.0}),
+        lambda client, session: _equity(**{"2026-11-06": 100_000.0, "2026-11-09": 102_000.0}),
     )
 
     report = ep.record_prior_reconciliation(
@@ -91,7 +90,7 @@ def test_tuesday_evening_reconciles_monday(monkeypatch) -> None:
 # ------------------------------------------------------------------ holiday gap
 
 def test_a_holiday_gap_reconciles_the_last_real_session(monkeypatch) -> None:
-    """Wed 2026-11-11 is a market holiday; the prior session is Mon 11-09."""
+    """A gap in the session list: the prior session is Mon 11-09, not Tuesday 11-10."""
     holiday_sessions = [FRI, MON, WED]
 
     assert sp.session_before(holiday_sessions, WED) == MON
@@ -103,7 +102,7 @@ def test_a_holiday_gap_reconciles_the_last_real_session(monkeypatch) -> None:
     _fills(monkeypatch)
     monkeypatch.setattr(
         ap, "fetch_equity_history",
-        lambda client, session: _equity(**{"2026-11-07": 100_000.0, "2026-11-10": 101_500.0}),
+        lambda client, session: _equity(**{"2026-11-06": 100_000.0, "2026-11-09": 101_500.0}),
     )
 
     report = ep.record_prior_reconciliation(
@@ -132,7 +131,7 @@ def test_the_email_dates_the_residual_to_the_session_it_belongs_to(monkeypatch) 
     _fills(monkeypatch)
     monkeypatch.setattr(
         ap, "fetch_equity_history",
-        lambda client, session: _equity(**{"2026-11-06": 100_000.0, "2026-11-07": 100_210.16}),
+        lambda client, session: _equity(**{"2026-11-05": 100_000.0, "2026-11-06": 100_210.16}),
     )
     report = ep.record_prior_reconciliation(
         session=FRI,
@@ -174,7 +173,7 @@ def test_the_current_session_still_says_its_close_is_not_published(monkeypatch) 
     _fills(monkeypatch)
     monkeypatch.setattr(
         ap, "fetch_equity_history",
-        lambda client, session: _equity(**{"2026-11-07": 100_000.0}),
+        lambda client, session: _equity(**{"2026-11-06": 100_000.0}),
     )
 
     report = ep.record_execution_component(

@@ -422,9 +422,10 @@ def _run(summary: RunSummary) -> int:
     summary.record_sleeve_pnl(sleeve_report)
 
     # -- 8b. Store the closes that reconciliation just read. The portfolio history
-    #        labels each close with the FOLLOWING calendar day, so on the evening of
-    #        D this read covers D-1 and earlier; published_closes has already turned
-    #        those labels back into sessions and dropped D. One upsert per evening
+    #        stamps each close on the session's own New York evening, so on the evening
+    #        of D this read covers D-1 and earlier (D's own stamp lands at 20:00 ET,
+    #        after this run); published_closes has already turned those stamps into
+    #        sessions and dropped D. One upsert per evening
     #        keeps the dashboard's NAV series current without giving the dashboard a
     #        broker credential or a second ingest path.
     #

@@ -24,14 +24,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _history(skip_session: str | None = None) -> tuple[list[str], dict[str, float]]:
-    """Sessions and their stamps, labelled with the following calendar day."""
+    """Sessions and their closes, keyed by session as the broker's stamps are."""
     sessions = nyse_sessions("2026-10-01", "2026-11-12")
     equity: dict[str, float] = {}
     for index, session in enumerate(sessions):
         if session == skip_session:
             continue
-        label = (date.fromisoformat(session) + timedelta(days=1)).isoformat()
-        equity[label] = 100_000.0 + index
+        equity[session] = 100_000.0 + index
     return sessions, equity
 
 
@@ -59,10 +58,8 @@ def test_the_backfill_covers_every_session_the_history_published(monkeypatch) ->
 
     assert sorted(closes) == sessions, "every session, in the same set the calendar names"
     for session in sessions:
-        assert closes[session] == equity[
-            (date.fromisoformat(session) + timedelta(days=1)).isoformat()
-        ]
-    assert closes["2026-10-01"] == equity["2026-10-02"], "the first session the chart draws"
+        assert closes[session] == equity[session]
+    assert closes["2026-10-01"] == equity["2026-10-01"], "the first session the chart draws"
     assert "2026-10-31" not in closes, "a Saturday is not a session"
     assert len(calls) > 1, "one window cannot reach from today back to October"
 

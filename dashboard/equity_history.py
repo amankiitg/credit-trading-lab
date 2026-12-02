@@ -12,7 +12,8 @@ on a quiet day, hundreds on a trend day -- so the series looked like the evening
 while tracking a different window.
 
 The close itself is published, and the evening reconciliation reads it from the
-portfolio history every run with a next-calendar-day stamp rule. It stores that read in
+portfolio history every run, keying each stamp by its New York session date. It stores
+that read in
 public.close_equity (scripts/run_signal.py step 8b), so this module is one table read:
 
   - no Alpaca credential on the dashboard, and no broker call from the page;

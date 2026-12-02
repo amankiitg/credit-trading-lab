@@ -19,8 +19,9 @@ That is what makes the first test the one that would have caught this.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -78,9 +79,13 @@ class FakeAlpaca:
     def get_portfolio_history(self, request):
         self.reads.append("portfolio_history")
         history = SimpleNamespace()
+        # Stamped the way the broker stamps: 20:00 in New York on the session's own
+        # date, which is what makes the New York date of a stamp the session date.
         history.timestamp = [
             int(
-                (date.fromisoformat(day) - date(1970, 1, 1)).total_seconds()
+                datetime.fromisoformat(day)
+                .replace(hour=20, tzinfo=ZoneInfo("America/New_York"))
+                .timestamp()
             )
             for day in sorted(self._equity)
         ]
@@ -148,12 +153,9 @@ def _run_signal_with(
 
     opening = 100_000.0
     closing = opening + expected + gap
-    # Alpaca stamps a close with the following calendar day, which is what
+    # Each close is keyed by its own session, which is what
     # risk.execution_pnl.close_equity reads.
-    equity = {
-        (date.fromisoformat(PRIOR_SESSION) + timedelta(days=1)).isoformat(): opening,
-        (date.fromisoformat(SESSION) + timedelta(days=1)).isoformat(): closing,
-    }
+    equity = {PRIOR_SESSION: opening, SESSION: closing}
 
     client = FakeAlpaca(equity=equity)
     connects: list[bool] = []

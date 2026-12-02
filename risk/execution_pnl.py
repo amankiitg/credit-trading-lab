@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Iterable, Mapping
 from zoneinfo import ZoneInfo
 
@@ -41,14 +41,23 @@ _SELL_SIDES = frozenset({"sell", "sell_short"})
 # accrual, a fee, a rounding in a fill price. Above it, something is unaccounted for.
 RECONCILE_WARN_DOLLARS = 50.0
 
-# The portfolio-history endpoint does not stamp a point on most session dates. Measured
-# over 2026-10-02..11-04 it had 24 points for 24 sessions but on the wrong labels: every
-# Monday was missing and every Saturday present, because each close is stamped with the
-# FOLLOWING calendar day. Reading the close of session D as "the first stamp strictly
-# after D" recovers all 24 sessions (max residual $1.84); reading it as "the stamp on D"
-# recovers 14 and reaches $1,974.87. convention_check() re-tests that every run and says
-# so if the endpoint ever changes its mind.
-EQUITY_STAMP_OFFSET_DAYS = 1
+# A close is keyed by the session it belongs to, and nothing here adds or subtracts days.
+# The broker stamps each close on the session's own New York evening -- 20:00 ET, or
+# 17:00 ET on an early close -- and execution.alpaca_paper.fetch_equity_history dates
+# those stamps in New York, so the key IS the session date.
+#
+# Dating them in UTC instead is what broke 2026-11-27, the 13:00 ET half day after
+# Thanksgiving: its close was stamped 17:00 ET, which is 22:00 UTC on the SAME day, so
+# it carried the label 11-27 while every full session's close carried the next calendar
+# day. "First stamp strictly after D" therefore skipped the half day and answered with
+# the next session's close, which made the 2026-11-30 reconciliation compare the 11-30
+# close against itself: nav change 0.00 and the whole -617.83 book P&L reported as
+# residual, while 11-27 absorbed the same -617.83 as a phantom loss.
+#
+# No offset can be right for both shapes, and a full session followed by an early close
+# (2026-12-23 then 12-24) puts two closes on one UTC date, where a dict keyed that way
+# keeps only the second. So convention_check() re-tests on every run whether the series
+# has gone back to next-day labels, and says so in the email if it has.
 
 
 @dataclass(frozen=True)
@@ -179,18 +188,27 @@ def execution_pnl(
     return ExecutionPnl(rows=rows, total=total, fill_count=count, skipped=skipped)
 
 
-def close_equity(
-    equity: Mapping[str, float], session: str, offset_days: int = EQUITY_STAMP_OFFSET_DAYS
-) -> float | None:
+def close_equity(equity: Mapping[str, float], session: str) -> float | None:
     """The account equity at the close of `session`, or None when it is not there.
 
-    The endpoint stamps a close with the following calendar day, so the close of session D
-    is the first stamp strictly after D. Reading it as "the stamp on D" loses every Monday
-    (whose close is stamped Tuesday) and invents every Saturday.
+    The series is keyed by session date, so this is a lookup and not arithmetic on dates.
+    Missing stays missing: a nearest-earlier or nearest-later value would silently pair
+    two different windows, which is the failure this module exists to remove.
     """
-    day = date.fromisoformat(session) + timedelta(days=offset_days - 1)
+    value = equity.get(str(session)[:10])
+    return None if value is None else float(value)
+
+
+def _first_stamp_after(equity: Mapping[str, float], session: str) -> float | None:
+    """The close of `session` as the first stamp dated after it -- the old reading.
+
+    Kept only for convention_check(): the labels used to carry the following calendar
+    day, and if the endpoint ever goes back to that, this reading starts explaining the
+    book better than the session-date one and the email says so.
+    """
+    day = str(session)[:10]
     for stamp in sorted(equity):
-        if date.fromisoformat(str(stamp)) > day:
+        if str(stamp)[:10] > day:
             return float(equity[stamp])
     return None
 
@@ -205,32 +223,22 @@ def published_closes(
     """Session -> close for every session in `sessions` this read actually covers.
 
     The row-by-row sibling of close_equity(), for storing the series rather than
-    reconciling one session. close_equity() takes the first stamp after a session,
-    which is the tolerant reading the reconciliation needs -- a Monday whose close is
-    labelled Tuesday still has a close. For a stored series that tolerance is wrong at
-    the edge of the read: a session with no stamp of its own near the window's start
-    would be labelled with a point from days later and written as this session's close.
-
-    So the label must be exactly the next calendar day (EQUITY_STAMP_OFFSET_DAYS), and
-    a session the read does not cover is skipped instead of guessed. Where both agree
-    -- every session the nightly read covers -- the values are identical, and
-    tests/test_execution_pnl.py pins that against close_equity().
+    reconciling one session. Both read the series the same way now, so a session either
+    has its own close or is skipped: no session is ever written with a point that
+    belongs to a different day.
 
     `before` is exclusive, so the evening job can ask for "D-1 and earlier" from the
     same read that includes a stamp for D itself once the broker has published it.
     """
-    available = {str(stamp)[:10] for stamp in equity}
     out: dict[str, float] = {}
     for raw in sorted({str(day)[:10] for day in sessions if day}):
         if before is not None and raw >= str(before)[:10]:
             continue
         if start is not None and raw < str(start)[:10]:
             continue
-        label = (
-            date.fromisoformat(raw) + timedelta(days=EQUITY_STAMP_OFFSET_DAYS)
-        ).isoformat()
-        if label in available:
-            out[raw] = float(equity[label])
+        value = equity.get(raw)
+        if value is not None:
+            out[raw] = float(value)
     return out
 
 
@@ -247,9 +255,8 @@ def equity_pair_reason(
       - the session is not in the calendar at all (a weekend, a holiday);
       - the previous close has no stamp (the book has no opening value);
       - THIS session's close has no stamp yet. That is the normal state of an evening
-        run: the endpoint labels each close with the FOLLOWING calendar day, so a run
-        at 17:30 ET on day D is asking for a point labelled D+1, which the broker has
-        not written yet.
+        run on a full session: the endpoint writes the stamp at 20:00 ET, so a run at
+        17:30 ET on day D is asking for a point the broker has not written yet.
 
     Naming it is the difference between "the reconciliation has nothing to compare"
     and "the equity close has not been published yet". The answer to the second is to
@@ -304,13 +311,15 @@ def convention_check(
     sessions: list[str],
     window: int = 10,
 ) -> dict:
-    """Is the stamp-offset reading still the better one? Re-tested every run.
+    """Is the session-date reading still the better one? Re-tested every run.
 
-    Two readings of the same series: the close of a session is the first stamp after it
-    (what this module uses), or it is the stamp on the session's own date (what a plain
-    reading would assume). The one that explains the trailing window better is the one the
-    data is actually following, so if the endpoint changes convention the comparison flips
-    and the email says so instead of the reconciliation drifting quietly.
+    Two readings of the same series: the close of a session is the stamp on the session's
+    own date (what this module uses, and what the endpoint writes), or it is the first
+    stamp after it, which is what the series looked like while the labels were being
+    dated in UTC and every full session's close landed on the next calendar day. The one
+    that explains the trailing window better is the one the data is actually following,
+    so if the endpoint goes back to next-day labels the comparison flips and the email
+    says so instead of the reconciliation drifting quietly.
 
     Execution P&L is deliberately left out: this compares two readings of the same series
     against the same expected values, so including it would only shrink both residuals
@@ -329,18 +338,18 @@ def convention_check(
     naive: list[float] = []
     for day in checked:
         expected = float(book_by_session[day])
-        shifted = session_equity_change(equity, sessions, day)
-        if shifted is not None:
-            current.append(abs(shifted - expected))
+        session_dated = session_equity_change(equity, sessions, day)
+        if session_dated is not None:
+            current.append(abs(session_dated - expected))
 
         index = sessions.index(day)
         if index == 0:
             continue
-        opening = equity.get(sessions[index - 1])
-        closing = equity.get(day)
+        opening = _first_stamp_after(equity, sessions[index - 1])
+        closing = _first_stamp_after(equity, day)
         if opening is None or closing is None:
             continue
-        naive.append(abs(float(closing) - float(opening) - expected))
+        naive.append(abs(closing - opening - expected))
 
     if len(current) < 3 or len(naive) < 3:
         return {"verdict": "unknown", "reason": "not enough paired sessions to compare"}
@@ -474,11 +483,11 @@ def record_prior_reconciliation(
 ) -> dict:
     """Reconcile the session that ended before the one the run just measured.
 
-    The equity history stamps each close with the FOLLOWING calendar day. At 17:30 ET
-    on session D the point labelled D+1 does not exist, so D's own residual cannot be
-    measured by that run -- but the point labelled D is the close of D-1, and it is
-    there. So tonight's residual belongs to D-1: the last session whose close has been
-    published. That is what makes the number appear daily instead of never.
+    The equity history stamps each close at 20:00 ET, four hours before the evening run
+    fires. At 17:30 ET on session D that stamp does not exist yet, so D's own residual
+    cannot be measured by that run -- but D-1's close was stamped the previous evening
+    and it is there. So tonight's residual belongs to D-1: the last session whose close
+    has been published. That is what makes the number appear daily instead of never.
 
     The decomposition being reconciled is the one that was PUBLISHED for D-1: its
     book total is read from the stored sleeve row rather than recomputed, so a later

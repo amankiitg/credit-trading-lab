@@ -89,6 +89,10 @@ class RunSummary:
     execution_note: str | None = None
     reconciliation: dict | None = None
     reconciliation_note: str | None = None
+    # A short's ex-date carry that the broker never debited: the line is the alert, and
+    # the reason is reported when the check itself could not run, so a skipped check is
+    # never readable as a quiet one.
+    distribution_overdue: dict | None = None
     extra: list[str] = field(default_factory=list)
 
     def mark_skip(self, reason: str) -> None:
@@ -148,6 +152,26 @@ class RunSummary:
             self.sleeve_pnl_note = f"Sleeve P&L FAILED ({status}): {reason}"
         else:
             self.sleeve_pnl_note = f"Sleeve P&L: not computed ({reason})"
+
+    def record_distribution_overdue(self, report: dict | None) -> None:
+        """Record the short-distribution debit check.
+
+        Three outcomes, kept apart on purpose: an alert line when a debit is overdue, a
+        named line when the check could not run, and silence when a debit the book is
+        owed simply has not come due yet.
+        """
+        if not report:
+            return
+        self.distribution_overdue = report
+        line = report.get("line")
+        if line:
+            self.extra.append(str(line))
+            return
+        if report.get("status") != "ok":
+            self.extra.append(
+                "Distribution debit check: not available "
+                f"({report.get('reason') or report.get('status')})"
+            )
 
     def record_execution_pnl(self, report: dict | None) -> None:
         """The traded part of the session, and the equity reconciliation that follows.

@@ -579,6 +579,51 @@ def fetch_session_dividends(client, session_date: str) -> list[dict]:
     return [row for row in rows if str(row.get("date") or "") == session_date]
 
 
+def fetch_distribution_activities(client, start_date: str, end_date: str) -> list[dict]:
+    """Every dividend-type activity the broker booked in [start_date, end_date], as a read.
+
+    Deliberately NOT the booking read: fetch_session_dividends stays narrow to its own
+    session so a debit is booked to exactly one date. This one is wider on purpose and
+    is used only to answer "has the broker booked this at all yet", which is a question
+    about presence, not an amount to add to any session's P&L. Rows carry their own ids
+    so the caller can dedupe across reads.
+
+    A failed read RAISES, for the same reason its sibling does: "the broker booked
+    nothing" and "the ledger could not be read" must not look the same.
+    """
+    params = {
+        "activity_types": ",".join(DIVIDEND_ACTIVITY_TYPES),
+        "after": f"{start_date}T00:00:00Z",
+        "until": f"{end_date}T00:00:00Z",
+        "direction": "asc",
+        "page_size": 100,
+    }
+    try:
+        activities = client.get("/account/activities", data=params)
+    except Exception as exc:
+        logger.error(
+            "fetch_distribution_activities(%s..%s) could not read the activity history: %s",
+            start_date, end_date, exc,
+        )
+        raise ActivitiesReadError(
+            f"activity history read failed: {type(exc).__name__}: {exc}"
+        ) from exc
+    if not isinstance(activities, list):
+        raise ActivitiesReadError(
+            f"activity history read returned {type(activities).__name__}, not a list"
+        )
+    rows: list[dict] = []
+    for item in activities:
+        dump = getattr(item, "model_dump", None)
+        if callable(dump):
+            rows.append(dump())
+        elif isinstance(item, dict):
+            rows.append(dict(item))
+        else:
+            rows.append(dict(item))
+    return rows
+
+
 # ---------------------------------------------------------------- positions
 
 def get_live_book(

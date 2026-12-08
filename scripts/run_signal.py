@@ -41,7 +41,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 
@@ -84,6 +84,11 @@ SLEEVE_PNL_MAX_SECS: float = float(os.environ.get("SLEEVE_PNL_MAX_SECS", "120"))
 # bookkeeping step, so a timeout here is a warning in the log, never a failed run.
 # Override with CLOSE_EQUITY_MAX_SECS.
 CLOSE_EQUITY_MAX_SECS: float = float(os.environ.get("CLOSE_EQUITY_MAX_SECS", "30"))
+
+# How far back the overdue-debit check looks for ex-dates. Two months covers every
+# monthly ex-date whose debit could still be missing, and it is a read of settled
+# history, not a trading window: nothing here changes what the book holds.
+PAY_DATE_LOOKBACK_DAYS: int = 60
 
 
 def main(max_secs: float | None = None) -> int:
@@ -461,6 +466,43 @@ def _run(summary: RunSummary) -> int:
                     "and the order file are unaffected",
                     type(exc).__name__, exc,
                 )
+
+    # -- 8c. The debit that never arrived. Step 8 adds a short's ex-date carry back,
+    #        because paper does not take the cash until the pay date. If the broker never
+    #        books it, that add-back stands forever and every later session is measured
+    #        against an expectation that will never arrive, which reads as a permanent
+    #        gap nobody can place. This reads the ledger for PRESENCE only, with its own
+    #        read deduped by activity id and never added to any session's P&L, and puts
+    #        one [WARN] line in the email when a debit is overdue.
+    #
+    #        Bookkeeping, like 8b: a failed check is named in the email and never fails
+    #        the run. The signal and the order file are already written by this point.
+    with step("8c distribution debit overdue check", logger):
+        from execution.calendar_utils import nyse_sessions
+        from risk.distribution_overdue import check_for_run
+
+        overdue_report: dict = {"status": "unavailable", "reason": "not attempted", "line": None}
+        try:
+            with step_budget(CLOSE_EQUITY_MAX_SECS, logger):
+                overdue_report = check_for_run(
+                    as_of=as_of_date,
+                    sessions=nyse_sessions(
+                        (
+                            date.fromisoformat(as_of_date)
+                            - timedelta(days=PAY_DATE_LOOKBACK_DAYS)
+                        ).isoformat(),
+                        as_of_date,
+                    ),
+                    client=alpaca,
+                    log=logger,
+                )
+        except (Exception, JobTimeout) as exc:
+            overdue_report = {
+                "status": "unavailable",
+                "reason": f"{type(exc).__name__}: {exc}",
+                "line": None,
+            }
+    summary.record_distribution_overdue(overdue_report)
 
     logger.info("run_signal complete for %s", today)
     return 0
